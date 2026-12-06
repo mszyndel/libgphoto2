@@ -6825,6 +6825,150 @@ camera_trigger_capture (Camera *camera, GPContext *context)
 	return GP_OK;
 }
 
+/* Only StoreNotAvailable is deferred: it can precede recording-state events
+ * after REC stop. Keep the handle across calls, without scanning the card or
+ * assuming that any particular delay makes the movie ready. */
+#define OLYMPUS_OMD_METADATA_ATTEMPTS 5
+#define OLYMPUS_OMD_METADATA_INTERVAL 250 /* milliseconds between attempts */
+
+static void
+olympus_omd_remove_pending (CameraPrivateLibrary *pl, unsigned int i)
+{
+	pl->olympus_pending_count--;
+	memmove (&pl->olympus_pending[i], &pl->olympus_pending[i+1],
+		 (pl->olympus_pending_count - i) * sizeof (pl->olympus_pending[0]));
+}
+
+static int
+camera_olympus_omd_wait_for_event (Camera *camera, int timeout,
+	CameraEventType *eventtype, void **eventdata, GPContext *context)
+{
+	CameraPrivateLibrary *pl = camera->pl;
+	PTPParams *params = &pl->params;
+	PTPContainer event;
+	struct timeval event_start = time_now ();
+	int back_off_wait = 0, received_event;
+	uint16_t ret;
+
+	do {
+		received_event = 0;
+		/* Always check the transport, even with unresolved metadata. */
+		C_PTP_REP (ptp_check_event (params));
+resolve_pending:
+		for (unsigned int i = 0; i < pl->olympus_pending_count; i++) {
+			OlympusPendingObject *pending = &pl->olympus_pending[i];
+			PTPObject *ob;
+			CameraFilePath *path;
+			int result, is_folder;
+
+			if (pending->attempts &&
+			    time_since (pending->last_attempt) < OLYMPUS_OMD_METADATA_INTERVAL)
+				continue;
+			pending->last_attempt = time_now ();
+			/* If reporting exhaustion ran out of memory, retry the report,
+			 * without issuing a sixth metadata request. */
+			ret = pending->attempts >= OLYMPUS_OMD_METADATA_ATTEMPTS
+				? PTP_RC_StoreNotAvailable
+				: ptp_object_want (params, pending->handle, PTPOBJECT_OBJECTINFO_LOADED, &ob);
+			if (ret == PTP_RC_StoreNotAvailable) {
+				if (pending->attempts < OLYMPUS_OMD_METADATA_ATTEMPTS)
+					pending->attempts++;
+				GP_LOG_D ("OM-D object %08x metadata unavailable, attempt %u/%u",
+					pending->handle, pending->attempts, OLYMPUS_OMD_METADATA_ATTEMPTS);
+				if (pending->attempts < OLYMPUS_OMD_METADATA_ATTEMPTS)
+					continue;
+				/* Report the unresolved handle once; never silently lose it or
+				 * turn a persistent failure into an endless retry loop. */
+				C_MEM (*eventdata = aprintf ("Olympus object %08x metadata unavailable (PTP 0x2013) after %u attempts; file notification unresolved",
+					pending->handle, pending->attempts));
+				GP_LOG_E ("%s", (char *)*eventdata);
+				*eventtype = GP_EVENT_UNKNOWN;
+				olympus_omd_remove_pending (pl, i);
+				return GP_OK;
+			}
+			C_PTP_REP (ret);
+			is_folder = ob->oi.ObjectFormat == PTP_OFC_Association;
+			C_MEM (path = calloc (1, sizeof (CameraFilePath)));
+			result = add_object_to_fs_and_path (camera, pending->handle, path, context);
+			if (result < GP_OK) {
+				free (path);
+				return result;
+			}
+			olympus_omd_remove_pending (pl, i);
+			if (is_folder) {
+				*eventtype = GP_EVENT_FOLDER_ADDED;
+				gp_filesystem_reset (camera->fs);
+			} else {
+				*eventtype = GP_EVENT_FILE_ADDED;
+			}
+			*eventdata = path;
+			return GP_OK;
+		}
+
+		while (ptp_get_one_event (params, &event)) {
+			received_event = 1;
+			back_off_wait = 0;
+			GP_LOG_D ("received event Code %04x, Param 1 %08x", event.Code, event.Param1);
+			switch (event.Code) {
+			case PTP_EC_Olympus_ObjectAdded:
+			case PTP_EC_Olympus_ObjectAdded_New:
+			case PTP_EC_ObjectAdded: {
+				unsigned int i;
+
+				if (!event.Param1)
+					break;
+				for (i = 0; i < pl->olympus_pending_count; i++)
+					if (pl->olympus_pending[i].handle == event.Param1)
+						break;
+				if (i < pl->olympus_pending_count)
+					break; /* duplicate notification during deferral */
+				if (i == OLYMPUS_OMD_PENDING_OBJECTS) {
+					gp_context_error (context, _("Too many pending Olympus objects; cannot defer handle %08x"), event.Param1);
+					return GP_ERROR_FIXED_LIMIT_EXCEEDED;
+				}
+				pl->olympus_pending[i] = (OlympusPendingObject){.handle = event.Param1};
+				pl->olympus_pending_count++;
+				/* Resolve a newly received object even for a zero-timeout poll. */
+				goto resolve_pending;
+			}
+			case PTP_EC_Olympus_DevicePropChanged:
+			case PTP_EC_Olympus_DevicePropChanged_New: {
+				char			*name, *content;
+				PTPDevicePropDesc	dpd;
+
+				*eventtype = GP_EVENT_UNKNOWN;
+				/* The vendor property-change event invalidates the cached descriptor. */
+				C_PTP_REP (ptp_generic_getdevicepropdesc (params, event.Param1&0xffff, &dpd));
+
+				ret = camera_lookup_by_property(camera, &dpd, &name, &content, context);
+				if (ret == GP_OK) {
+					*eventdata = aprintf("PTP Property %04x changed, \"%s\" to \"%s\"", event.Param1 & 0xffff, name, content?content:"");
+					free (name);
+					free (content);
+				} else {
+					*eventdata = aprintf("PTP Property %04x changed", event.Param1 & 0xffff);
+				}
+				ptp_free_devicepropdesc (&dpd);
+				return GP_OK;
+			}
+			default:
+				*eventtype = GP_EVENT_UNKNOWN;
+				*eventdata = aprintf("PTP Event %04x, Param1 %08x", event.Code, event.Param1);
+				return GP_OK;
+			}
+			if (time_since (event_start) >= timeout)
+				break;
+		}
+#ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
+		break; /* Preserve the shared helper's immediate timeout in fuzz builds. */
+#endif
+	} while (time_since (event_start) < timeout &&
+		 (received_event || waiting_for_timeout (&back_off_wait, event_start, timeout)));
+
+	*eventtype = GP_EVENT_TIMEOUT;
+	return GP_OK;
+}
+
 static int
 camera_wait_for_event (Camera *camera, int timeout,
 		       CameraEventType *eventtype, void **eventdata,
@@ -7507,68 +7651,8 @@ sonyout:
 		*eventtype = GP_EVENT_TIMEOUT;
 		return GP_OK;
 	}
-	if 	(params->deviceinfo.VendorExtensionID == PTP_VENDOR_GP_OLYMPUS_OMD)
-	{
-		uint32_t newobject = 0;
-		do {
-			C_PTP_REP (ptp_check_event (params));
-
-			while (ptp_get_one_event(params, &event)) {
-				GP_LOG_D ("received event Code %04x, Param 1 %08x", event.Code, event.Param1);
-				switch (event.Code) {
-				case PTP_EC_Olympus_ObjectAdded:
-				case PTP_EC_Olympus_ObjectAdded_New:
-				case PTP_EC_ObjectAdded:
-					newobject = event.Param1;
-					goto downloadomdfile;
-				case PTP_EC_Olympus_DevicePropChanged:
-				case PTP_EC_Olympus_DevicePropChanged_New: {
-					char			*name, *content;
-					PTPDevicePropDesc	dpd;
-
-					*eventtype = GP_EVENT_UNKNOWN;
-					/* The vendor property-change event invalidates the cached descriptor. */
-					C_PTP_REP (ptp_generic_getdevicepropdesc (params, event.Param1&0xffff, &dpd));
-
-					ret = camera_lookup_by_property(camera, &dpd, &name, &content, context);
-					if (ret == GP_OK) {
-						*eventdata = aprintf("PTP Property %04x changed, \"%s\" to \"%s\"", event.Param1 & 0xffff, name, content?content:"");
-						free (name);
-						free (content);
-					} else {
-						*eventdata = aprintf("PTP Property %04x changed", event.Param1 & 0xffff);
-					}
-					ptp_free_devicepropdesc (&dpd);
-					return GP_OK;
-				}
-				default:
-					*eventtype = GP_EVENT_UNKNOWN;
-					*eventdata = aprintf("PTP Event %04x, Param1 %08x", event.Code, event.Param1);
-					return GP_OK;
-				}
-			}
-		}  while (waiting_for_timeout (&back_off_wait, event_start, timeout));
-
-downloadomdfile:
-		if (newobject != 0) {
-			PTPObject *ob;
-
-			C_MEM (path = calloc(1, sizeof(CameraFilePath)));
-			CR (add_object_to_fs_and_path (camera, newobject, path, context));
-
-			C_PTP (ptp_find_object_in_cache (params, newobject, &ob));
-			if (ob->oi.ObjectFormat == PTP_OFC_Association) {
-				*eventtype = GP_EVENT_FOLDER_ADDED;
-				gp_filesystem_reset (camera->fs);
-			} else {
-				*eventtype = GP_EVENT_FILE_ADDED;
-			}
-			*eventdata = path;
-			return GP_OK;
-		}
-		*eventtype = GP_EVENT_TIMEOUT;
-		return GP_OK;
-	}
+	if (params->deviceinfo.VendorExtensionID == PTP_VENDOR_GP_OLYMPUS_OMD)
+		return camera_olympus_omd_wait_for_event (camera, timeout, eventtype, eventdata, context);
 
 	/* Wait for the whole timeout period */
 	CR (gp_port_get_timeout (camera->port, &oldtimeout));

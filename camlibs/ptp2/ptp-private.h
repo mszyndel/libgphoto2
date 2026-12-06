@@ -174,9 +174,19 @@ time_since (const struct timeval start) {
 	return ((curtime.tv_sec - start.tv_sec)*1000)+((curtime.tv_usec - start.tv_usec)/1000);
 }
 
+/* Bounded, session-local metadata work for OM-D ObjectAdded notifications. */
+#define OLYMPUS_OMD_PENDING_OBJECTS 32
+typedef struct {
+	uint32_t handle;
+	unsigned int attempts;
+	struct timeval last_attempt;
+} OlympusPendingObject;
+
 struct _CameraPrivateLibrary {
 	PTPParams params;
 	int checkevents;
+	OlympusPendingObject olympus_pending[OLYMPUS_OMD_PENDING_OBJECTS];
+	unsigned int olympus_pending_count;
 };
 
 struct _PTPData {
