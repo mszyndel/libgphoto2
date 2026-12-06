@@ -5756,6 +5756,7 @@ camera_olympus_omd_capture (Camera *camera, CameraCaptureType type, CameraFilePa
 	uint32_t	newobject = 0;
 	struct timeval	event_start;
 	int		back_off_wait = 0;
+	int		received_event;
 	PTPPropValue	propval;
 
 	// clear out old events
@@ -5769,9 +5770,15 @@ camera_olympus_omd_capture (Camera *camera, CameraCaptureType type, CameraFilePa
 
 	event_start = time_now();
 	do {
+		received_event = 0;
 		C_PTP_REP (ptp_check_event (params));
 
 		while (ptp_get_one_event(params, &event)) {
+			/* A stream of notifications must not extend the capture deadline. */
+			if (time_since (event_start) >= 65000)
+				goto downloadfile;
+			received_event = 1;
+			back_off_wait = 0;
 			/* OM-D C103 is an AF-frame notification, not an object handle. */
 			switch (event.Code) {
 			case PTP_EC_Olympus_ObjectAdded:
@@ -5796,7 +5803,13 @@ camera_olympus_omd_capture (Camera *camera, CameraCaptureType type, CameraFilePa
 				break;
 			}
 		}
-	}  while (waiting_for_timeout (&back_off_wait, event_start, 65000)); /* wait for 0.5 seconds after busy is no longer signaled */
+		/* USB reads one notification at a time. Drain available events before
+		 * backing off, but still stop after 65 seconds if events keep coming. */
+#ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
+		break; /* Preserve the shared helper's immediate timeout in fuzz builds. */
+#endif
+	} while (time_since (event_start) < 65000 &&
+		 (received_event || waiting_for_timeout (&back_off_wait, event_start, 65000)));
 
 downloadfile:
 
